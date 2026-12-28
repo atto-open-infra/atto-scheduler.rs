@@ -21,6 +21,8 @@ pub struct Intent {
     pub job: i64, pub installation: i64, pub repository: i64,
     pub revision: Vec<u8>, pub generation: i64, pub status: String,
 }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Claimed { pub lease: Lease, pub spec: JobSpec, pub expires: i64 }
 pub struct Scheduler { db: Connection }
 impl Scheduler {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -87,6 +89,34 @@ impl Scheduler {
         bump(&tx,job)?;
         tx.commit()?; Ok(Some(Lease{job,epoch,worker}))
     }
+    /// Atomic scope-specific claim + immutable job identity for a trusted pool.
+    /// Scope is authenticated by the host; never accept it from guest input.
+    pub fn claim_for(&mut self, installation:i64, repository:i64, worker:i64, now:i64, ttl:i64) -> Result<Option<Claimed>> {
+        if installation<=0 || repository<=0 || worker<=0 || ttl<=0 {return Err(Error::Invalid);}
+        let expires=now.checked_add(ttl).ok_or(Error::Invalid)?;
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tick(&tx,now)?;
+        let row: Option<(i64,i64,Vec<u8>,Vec<u8>,Vec<u8>)>=tx.query_row(
+          "SELECT id,epoch,body,revision,pipeline FROM jobs WHERE installation=?1 AND repository=?2
+           AND (state='queued' OR (state='running' AND expires<=?3)) ORDER BY id LIMIT 1",
+          params![installation,repository,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let Some((job,old,body,rev,pipeline))=row else{tx.commit()?;return Ok(None)};
+        let spec=JobSpec{installation,repository,signed_body:body.try_into().map_err(|_|Error::Invalid)?,
+          revision:rev.try_into().map_err(|_|Error::Invalid)?,pipeline:pipeline.try_into().map_err(|_|Error::Invalid)?};
+        let epoch=old.checked_add(1).ok_or(Error::Invalid)?;
+        tx.execute("UPDATE jobs SET state='running',epoch=?1,worker=?2,expires=?3 WHERE id=?4",params![epoch,worker,expires,job])?;
+        bump(&tx,job)?;
+        tx.commit()?;Ok(Some(Claimed{lease:Lease{job,epoch,worker},spec,expires}))
+    }
+    /// Scope-specific publication scan prevents another tenant's backlog from starving this pool.
+    pub fn pending_for(&self,installation:i64,repository:i64)->Result<Vec<Intent>> {
+        if installation<=0||repository<=0{return Err(Error::Invalid);}
+        let mut stmt=self.db.prepare("SELECT j.id,j.installation,j.repository,j.revision,p.generation,j.state
+          FROM jobs j JOIN publication p ON j.id=p.job WHERE p.generation>p.acknowledged
+          AND j.installation=?1 AND j.repository=?2 ORDER BY j.id LIMIT 100")?;
+        let result=stmt.query_map(params![installation,repository],|r|Ok(Intent{job:r.get(0)?,installation:r.get(1)?,repository:r.get(2)?,revision:r.get(3)?,generation:r.get(4)?,status:r.get(5)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(result)
+    }
     /// Success here is only a build observation, never a verification or release.
     pub fn complete(&mut self, lease: Lease, now: i64, artifact: Option<[u8;32]>) -> Result<()> {
         if artifact==Some([0;32]) { return Err(Error::Invalid); }
@@ -137,6 +167,18 @@ fn bump(tx:&Transaction<'_>,job:i64)->Result<()> {
 mod tests {
     use super::*;
     fn spec()->JobSpec { JobSpec{installation:1,repository:2,signed_body:[3;32],revision:[4;20],pipeline:[5;32]} }
+    #[test]
+    fn scoped_claim_and_publication_use_exact_job_identity() {
+        let d=tempfile::tempdir().unwrap();let mut s=Scheduler::open(d.path().join("ci.db")).unwrap();
+        let a=spec();let mut b=spec();b.repository=99;b.revision=[9;20];let id=s.submit(&a).unwrap();let other=s.submit(&b).unwrap();
+        assert!(s.claim_for(1,3,7,1,10).unwrap().is_none());
+        let c=s.claim_for(1,99,7,2,10).unwrap().unwrap();assert_eq!(c.lease.job,other);assert_eq!(c.spec,b);
+        assert_eq!(s.pending_for(1,2).unwrap()[0].job,id);
+        assert_eq!(s.pending_for(1,99).unwrap().len(),1);
+        assert!(s.claim_for(1,99,8,3,10).unwrap().is_none());
+        let c2=s.claim_for(1,99,8,12,10).unwrap().unwrap();assert_eq!(c2.spec,b);assert!(c2.lease.epoch>c.lease.epoch);
+        assert!(matches!(s.complete(c.lease,13,None),Err(Error::Stale)));
+    }
     #[test]
     fn duplicate_and_outbox_survive_reopen() {
         let d=tempfile::tempdir().unwrap(); let path=d.path().join("ci.db");
